@@ -69,37 +69,38 @@ func Export(ctx context.Context, dbPath string, duration time.Duration, outPath 
 	if err != nil {
 		return wrapSnapshotIOError(filteredPath, err)
 	}
+	defer func() {
+		if filteredDB != nil {
+			_ = filteredDB.Close()
+		}
+	}()
 	if err := store.RunMigrations(filteredDB); err != nil {
-		_ = filteredDB.Close()
 		return wrapSnapshotIOError(filteredPath, err)
 	}
 
 	cutoff := time.Now().Add(-duration)
 	spansCount, err := copySpans(ctx, copyDB, filteredDB, cutoff)
 	if err != nil {
-		_ = filteredDB.Close()
 		return err
 	}
 	logsCount, err := copyLogs(ctx, copyDB, filteredDB, cutoff)
 	if err != nil {
-		_ = filteredDB.Close()
 		return err
 	}
 	if err := rebuildErrorGroups(ctx, filteredDB); err != nil {
-		_ = filteredDB.Close()
 		return err
 	}
 	if err := rebuildQueryStats(ctx, filteredDB); err != nil {
-		_ = filteredDB.Close()
 		return err
 	}
 
 	if _, err := filteredDB.ExecContext(ctx, `PRAGMA wal_checkpoint(FULL);`); err != nil {
-		_ = filteredDB.Close()
 		return wrapSnapshotIOError(filteredPath, err)
 	}
-	if err := filteredDB.Close(); err != nil {
-		return wrapSnapshotIOError(filteredPath, err)
+	closeErr := filteredDB.Close()
+	filteredDB = nil
+	if closeErr != nil {
+		return wrapSnapshotIOError(filteredPath, closeErr)
 	}
 
 	meta := ExportMetadata{
@@ -224,10 +225,6 @@ func copyLogs(ctx context.Context, source, target *sql.DB, cutoff time.Time) (in
 }
 
 func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `DELETE FROM error_groups`); err != nil {
-		return wrapSnapshotIOError("error_groups", err)
-	}
-
 	type aggregate struct {
 		excType      string
 		messageNorm  string
@@ -247,7 +244,6 @@ func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return wrapSnapshotIOError("spans", err)
 	}
-	defer rows.Close()
 
 	groups := make(map[string]*aggregate)
 	for rows.Next() {
@@ -258,11 +254,13 @@ func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
 			eventsRaw string
 		)
 		if err := rows.Scan(&spanID, &service, &timestamp, &eventsRaw); err != nil {
+			_ = rows.Close()
 			return wrapSnapshotIOError("spans", err)
 		}
 
 		events, err := parseExceptionEvents(eventsRaw)
 		if err != nil {
+			_ = rows.Close()
 			return err
 		}
 		for _, event := range events {
@@ -289,7 +287,23 @@ func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return wrapSnapshotIOError("spans", err)
+	}
+	if err := rows.Close(); err != nil {
+		return wrapSnapshotIOError("spans", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapSnapshotIOError("error_groups", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM error_groups`); err != nil {
+		return wrapSnapshotIOError("error_groups", err)
 	}
 
 	for fingerprint, group := range groups {
@@ -297,7 +311,7 @@ func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
 		if err != nil {
 			return err
 		}
-		if _, err := db.ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO error_groups (
 				fingerprint, exc_type, message_norm, count, first_seen, last_seen, services, sample_span_id
@@ -313,6 +327,10 @@ func rebuildErrorGroups(ctx context.Context, db *sql.DB) error {
 		); err != nil {
 			return wrapSnapshotIOError("error_groups", err)
 		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return wrapSnapshotIOError("error_groups", err)
 	}
 
 	return nil
@@ -332,20 +350,28 @@ func rebuildQueryStats(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return wrapSnapshotIOError("spans", err)
 	}
-	defer rows.Close()
 
+	spans := make([]store.SpanRecord, 0)
 	for rows.Next() {
 		var span store.SpanRecord
 		if err := rows.Scan(&span.TraceID, &span.SpanID, &span.StartTimeUnix, &span.EndTimeUnix, &span.Attributes); err != nil {
+			_ = rows.Close()
 			return wrapSnapshotIOError("spans", err)
 		}
+		spans = append(spans, span)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return wrapSnapshotIOError("spans", err)
+	}
+	if err := rows.Close(); err != nil {
+		return wrapSnapshotIOError("spans", err)
+	}
+
+	for _, span := range spans {
 		if err := store.RecordDBSpan(ctx, db, span); err != nil {
 			return err
 		}
-	}
-
-	if err := rows.Err(); err != nil {
-		return wrapSnapshotIOError("spans", err)
 	}
 
 	return nil
@@ -406,10 +432,18 @@ func writeBundle(outPath, filteredDBPath string, meta ExportMetadata) error {
 	if err != nil {
 		return wrapSnapshotIOError(outPath, err)
 	}
-	defer file.Close()
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
 
 	archive := zip.NewWriter(file)
-	defer archive.Close()
+	defer func() {
+		if archive != nil {
+			_ = archive.Close()
+		}
+	}()
 
 	dataEntry, err := archive.Create("data.db")
 	if err != nil {
@@ -427,8 +461,16 @@ func writeBundle(outPath, filteredDBPath string, meta ExportMetadata) error {
 		return wrapSnapshotIOError(outPath, err)
 	}
 
-	if err := archive.Close(); err != nil {
-		return wrapSnapshotIOError(outPath, err)
+	closeArchiveErr := archive.Close()
+	archive = nil
+	if closeArchiveErr != nil {
+		return wrapSnapshotIOError(outPath, closeArchiveErr)
+	}
+
+	closeFileErr := file.Close()
+	file = nil
+	if closeFileErr != nil {
+		return wrapSnapshotIOError(outPath, closeFileErr)
 	}
 
 	return nil

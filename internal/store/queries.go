@@ -245,20 +245,29 @@ func DeleteOldDBSpans(ctx context.Context, db *sql.DB, cutoff time.Time) error {
 	if err != nil {
 		return fmt.Errorf("query retained db spans: %w", err)
 	}
-	defer rows.Close()
 
+	spans := make([]SpanRecord, 0)
 	for rows.Next() {
 		var span SpanRecord
 		if err := rows.Scan(&span.TraceID, &span.SpanID, &span.StartTimeUnix, &span.EndTimeUnix, &span.Attributes); err != nil {
+			_ = rows.Close()
 			return fmt.Errorf("scan retained db span: %w", err)
 		}
-		if err := RecordDBSpan(ctx, db, span); err != nil {
-			return err
-		}
+		spans = append(spans, span)
 	}
 
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return fmt.Errorf("iterate retained db spans: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close retained db spans: %w", err)
+	}
+
+	for _, span := range spans {
+		if err := RecordDBSpan(ctx, db, span); err != nil {
+			return err
+		}
 	}
 
 	return nil
