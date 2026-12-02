@@ -3,6 +3,7 @@ package snapshot
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,11 +42,16 @@ func Import(bundlePath string, targetDBPath string) error {
 	}
 
 	tempTarget := targetDBPath + ".tmp"
+	defer os.Remove(tempTarget)
 	if err := writeArchiveFile(dataFile, tempTarget); err != nil {
 		return err
 	}
-	defer os.Remove(tempTarget)
 
+	for _, sidecar := range []string{targetDBPath + "-wal", targetDBPath + "-shm"} {
+		if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return wrapSnapshotIOError(sidecar, err)
+		}
+	}
 	if err := os.RemoveAll(targetDBPath); err != nil {
 		return wrapSnapshotIOError(targetDBPath, err)
 	}
@@ -92,10 +98,20 @@ func writeArchiveFile(file *zip.File, targetPath string) error {
 	if err != nil {
 		return wrapSnapshotIOError(targetPath, err)
 	}
-	defer writer.Close()
+	defer func() {
+		if writer != nil {
+			_ = writer.Close()
+		}
+	}()
 
 	if _, err := io.Copy(writer, reader); err != nil {
 		return wrapSnapshotIOError(targetPath, err)
+	}
+
+	closeErr := writer.Close()
+	writer = nil
+	if closeErr != nil {
+		return wrapSnapshotIOError(targetPath, closeErr)
 	}
 
 	return nil

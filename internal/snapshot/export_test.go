@@ -83,6 +83,49 @@ func TestImportRestoresBundle(t *testing.T) {
 	require.Equal(t, "trace-recent", traces[0].TraceID)
 }
 
+func TestImportRemovesStaleWALSidecars(t *testing.T) {
+	t.Parallel()
+
+	sourceDB := openSnapshotDB(t, t.TempDir()+"/source.db")
+	seedSnapshotData(t, sourceDB)
+
+	bundlePath := filepath.Join(t.TempDir(), "fixture.lantern")
+	require.NoError(t, Export(context.Background(), dbPath(t, sourceDB), time.Minute, bundlePath))
+
+	targetPath := filepath.Join(t.TempDir(), "restored.db")
+	require.NoError(t, os.WriteFile(targetPath+"-wal", []byte("stale-wal"), 0o644))
+	require.NoError(t, os.WriteFile(targetPath+"-shm", []byte("stale-shm"), 0o644))
+
+	require.NoError(t, Import(bundlePath, targetPath))
+
+	_, walErr := os.Stat(targetPath + "-wal")
+	require.ErrorIs(t, walErr, os.ErrNotExist)
+	_, shmErr := os.Stat(targetPath + "-shm")
+	require.ErrorIs(t, shmErr, os.ErrNotExist)
+
+	targetDB := openSnapshotDB(t, targetPath)
+	traces, err := store.ListTraces(context.Background(), targetDB, store.TraceFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, traces, 1)
+}
+
+func TestRebuildQueryStatsWorksOnSingleConnectionPool(t *testing.T) {
+	t.Parallel()
+
+	db := openSnapshotDB(t, filepath.Join(t.TempDir(), "single-conn.db"))
+	seedSnapshotData(t, db)
+	db.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(t, rebuildQueryStats(ctx, db))
+
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM db_queries`).Scan(&count))
+	require.Equal(t, 1, count)
+}
+
 func openSnapshotDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
 
